@@ -208,7 +208,7 @@ jobs:
           find "$release_dir" -path "$release_dir/.venv" -prune -o \
             -type d -name '__pycache__' -print0 | xargs -0 -r rm -rf --
           find "$release_dir" -path "$release_dir/.venv" -prune -o \
-            -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+            -type f \( -name '*.pyc' -o -name '*.pyo' \) -print0 | xargs -0 -r rm -f --
 
           stop_backend() {
             if [[ -n "$systemd_service" ]]; then
