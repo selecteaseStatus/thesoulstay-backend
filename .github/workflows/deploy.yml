@@ -1,0 +1,303 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Validate and deploy production backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: production
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Validate deployment configuration
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          test -n "$DEPLOY_HOST" || { echo "DEPLOY_HOST secret is missing"; exit 1; }
+          test -n "$DEPLOY_USER" || { echo "DEPLOY_USER secret is missing"; exit 1; }
+          test -n "$DEPLOY_SSH_KEY" || { echo "DEPLOY_SSH_KEY secret is missing"; exit 1; }
+          test -n "$DEPLOY_KNOWN_HOSTS" || { echo "DEPLOY_KNOWN_HOSTS secret is missing"; exit 1; }
+
+      - name: Install and validate backend
+        env:
+          DB_NAME: ""
+          DJANGO_SECRET_KEY: github-actions-validation-only
+          DEBUG: "False"
+        run: |
+          set -Eeuo pipefail
+          python -m pip install --no-cache-dir --upgrade pip
+          python -m pip install --no-cache-dir -r requirements.txt
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+
+      - name: Package release without secrets
+        id: release
+        run: |
+          set -Eeuo pipefail
+          release_id="release-$(date -u +'%Y%m%d-%H%M%S')-${GITHUB_SHA::7}"
+          archive_name="${release_id}.tar.gz"
+
+          tar -czf "$GITHUB_WORKSPACE/$archive_name" \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='__pycache__' \
+            --exclude='*.pyc' \
+            --exclude='*.sqlite3' \
+            --exclude='db.sqlite3' \
+            --exclude='.venv' \
+            --exclude='venv' \
+            --exclude='media' \
+            --exclude='staticfiles' \
+            --exclude='client_secret_*.json' \
+            --exclude='*.pem' \
+            --exclude='*.key' \
+            .
+
+          if tar -tzf "$GITHUB_WORKSPACE/$archive_name" | grep -Eq '(^|/)\.env($|\.)|client_secret_.*\.json$'; then
+            echo "Secret configuration was found in the release archive" >&2
+            exit 1
+          fi
+
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "archive_name=$archive_name" >> "$GITHUB_OUTPUT"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -Eeuo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Upload release
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          ARCHIVE_NAME: ${{ steps.release.outputs.archive_name }}
+        run: |
+          set -Eeuo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
+            'mkdir -p "$HOME/backend" "$HOME/current" "$HOME/config" "$HOME/.deploy"'
+          scp -i "$HOME/.ssh/deploy_key" -P "$DEPLOY_PORT" \
+            "$GITHUB_WORKSPACE/$ARCHIVE_NAME" \
+            "$DEPLOY_USER@$DEPLOY_HOST:~/.deploy/$ARCHIVE_NAME"
+
+      - name: Activate release and retain three backups
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          ARCHIVE_NAME: ${{ steps.release.outputs.archive_name }}
+          BACKEND_PORT: ${{ vars.BACKEND_PORT || '8000' }}
+          BACKEND_SYSTEMD_SERVICE: ${{ vars.BACKEND_SYSTEMD_SERVICE }}
+        run: |
+          set -Eeuo pipefail
+          ssh -i "$HOME/.ssh/deploy_key" -p "$DEPLOY_PORT" \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            bash -s -- "$RELEASE_ID" "$ARCHIVE_NAME" "$BACKEND_PORT" "$BACKEND_SYSTEMD_SERVICE" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+
+          release_id="${1:-}"
+          archive_name="${2:-}"
+          backend_port="${3:-8000}"
+          systemd_service="${4:-}"
+
+          [[ "$release_id" =~ ^release-[0-9]{8}-[0-9]{6}-[0-9a-f]{7}$ ]] || { echo "Invalid release identifier" >&2; exit 1; }
+          [[ "$archive_name" == "$release_id.tar.gz" ]] || { echo "Invalid archive name" >&2; exit 1; }
+          [[ "$backend_port" =~ ^[0-9]{2,5}$ ]] && (( backend_port >= 1 && backend_port <= 65535 )) || { echo "Invalid backend port" >&2; exit 1; }
+          [[ -z "$systemd_service" || "$systemd_service" =~ ^[A-Za-z0-9_.@-]+$ ]] || { echo "Invalid systemd service name" >&2; exit 1; }
+
+          backend_root="$HOME/backend"
+          config_root="$HOME/config"
+          current_root="$HOME/current"
+          shared_env="$config_root/.env"
+          archive_path="$HOME/.deploy/$archive_name"
+          release_dir="$backend_root/$release_id"
+          incoming_dir="$backend_root/.$release_id.incoming"
+          current_link="$current_root/backend"
+          temporary_link="$current_root/.backend-$release_id"
+          previous_target=""
+          process_stopped=false
+
+          [[ -f "$shared_env" ]] || { echo "Create production environment file at $shared_env before deploying" >&2; exit 1; }
+          [[ -f "$archive_path" ]] || { echo "Release archive not found" >&2; exit 1; }
+          [[ ! -e "$release_dir" ]] || { echo "Release already exists" >&2; exit 1; }
+          [[ ! -e "$current_link" || -L "$current_link" ]] || { echo "$current_link is not a symlink" >&2; exit 1; }
+          command -v python3 >/dev/null 2>&1 || { echo "python3 is required on the server" >&2; exit 1; }
+          command -v psql >/dev/null 2>&1 || { echo "PostgreSQL client 17 is required on the server" >&2; exit 1; }
+          psql --version | grep -Eq 'PostgreSQL\) 17\.' || { echo "Expected PostgreSQL client major version 17" >&2; exit 1; }
+          if [[ -z "$systemd_service" ]] && ! command -v pm2 >/dev/null 2>&1; then
+            echo "Install PM2 or configure BACKEND_SYSTEMD_SERVICE" >&2
+            exit 1
+          fi
+
+          if [[ -L "$current_link" ]]; then
+            previous_target="$(readlink "$current_link")"
+          fi
+
+          cleanup() {
+            rm -rf -- "$incoming_dir"
+            rm -f -- "$temporary_link"
+            if [[ ! -L "$current_link" || "$(readlink "$current_link")" != "$release_dir" ]]; then
+              rm -rf -- "$release_dir"
+            fi
+            if [[ "$process_stopped" == true && -n "$previous_target" && -d "$previous_target" ]]; then
+              ln -s "$previous_target" "$temporary_link"
+              mv -Tf "$temporary_link" "$current_link"
+              restart_backend || true
+            fi
+          }
+          trap cleanup ERR INT TERM
+
+          rm -rf -- "$incoming_dir"
+          mkdir -p "$incoming_dir"
+          tar -xzf "$archive_path" -C "$incoming_dir"
+          [[ -f "$incoming_dir/manage.py" && -f "$incoming_dir/requirements.txt" ]] || { echo "Backend release files are missing" >&2; exit 1; }
+          [[ ! -e "$incoming_dir/.env" ]] || { echo "Release must not contain .env" >&2; exit 1; }
+
+          # Move before creating the venv because its executables contain absolute paths.
+          mv "$incoming_dir" "$release_dir"
+          ln -s "$shared_env" "$release_dir/.env"
+          python3 -m venv "$release_dir/.venv"
+          "$release_dir/.venv/bin/python" -m pip install --no-cache-dir --upgrade pip
+          "$release_dir/.venv/bin/python" -m pip install --no-cache-dir -r "$release_dir/requirements.txt"
+
+          (
+            cd "$release_dir"
+            .venv/bin/python manage.py check --deploy
+            .venv/bin/python manage.py migrate --noinput
+            .venv/bin/python manage.py collectstatic --noinput
+          )
+
+          # Remove bytecode generated by validation so every process starts clean.
+          find "$release_dir" -path "$release_dir/.venv" -prune -o \
+            -type d -name '__pycache__' -print0 | xargs -0 -r rm -rf --
+          find "$release_dir" -path "$release_dir/.venv" -prune -o \
+            -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+
+          stop_backend() {
+            if [[ -n "$systemd_service" ]]; then
+              if (( EUID == 0 )); then
+                systemctl stop "$systemd_service"
+              else
+                sudo -n systemctl stop "$systemd_service"
+              fi
+            else
+              pm2 delete soulstay-backend >/dev/null 2>&1 || true
+            fi
+          }
+
+          restart_backend() {
+            if [[ -n "$systemd_service" ]]; then
+              if (( EUID == 0 )); then
+                systemctl restart "$systemd_service"
+                systemctl is-active --quiet "$systemd_service"
+              else
+                sudo -n systemctl restart "$systemd_service"
+                sudo -n systemctl is-active --quiet "$systemd_service"
+              fi
+            else
+              cd "$current_link"
+              pm2 start .venv/bin/gunicorn \
+                --name soulstay-backend \
+                --interpreter none \
+                --cwd "$current_link" \
+                -- config.wsgi:application \
+                --bind "127.0.0.1:$backend_port" \
+                --workers 2 \
+                --timeout 120
+              pm2 describe soulstay-backend >/dev/null 2>&1
+            fi
+
+            for attempt in {1..15}; do
+              if curl --fail --silent --show-error "http://127.0.0.1:$backend_port/api/health/" >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Backend health check failed on port $backend_port" >&2
+            return 1
+          }
+
+          # Stop the old process only after the new release is fully prepared.
+          stop_backend
+          process_stopped=true
+          ln -s "$release_dir" "$temporary_link"
+          mv -Tf "$temporary_link" "$current_link"
+          rm -f -- "$archive_path"
+
+          if ! restart_backend; then
+            echo "New release failed; restoring previous backend" >&2
+            if [[ -n "$previous_target" && -d "$previous_target" ]]; then
+              ln -s "$previous_target" "$temporary_link"
+              mv -Tf "$temporary_link" "$current_link"
+              restart_backend || true
+              rm -rf -- "$release_dir"
+            fi
+            exit 1
+          fi
+          process_stopped=false
+
+          if [[ -z "$systemd_service" ]]; then
+            pm2 save
+          fi
+
+          mapfile -d '' releases < <(
+            find "$backend_root" -mindepth 1 -maxdepth 1 -type d -name 'release-*' \
+              -printf '%T@ %p\0' | sort -z -nr
+          )
+
+          # Retain the active release and three previous backups.
+          for (( index=4; index<${#releases[@]}; index++ )); do
+            old_release="${releases[$index]#* }"
+            if [[ "$old_release" == "$backend_root"/release-* && "$old_release" != "$release_dir" ]]; then
+              rm -rf -- "$old_release"
+            fi
+          done
+
+          trap - ERR INT TERM
+          echo "Activated $release_dir -> $current_link"
+          REMOTE_SCRIPT
+
+      - name: Deployment summary
+        env:
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+        run: |
+          {
+            echo "### Backend deployed"
+            echo "- Release: \`$RELEASE_ID\`"
+            echo "- Current: \`~/current/backend\`"
+            echo "- Environment: \`~/config/.env\` (server only)"
+            echo "- Retention: active release plus three backups"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,23 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+django = "<6.0,>=5.2"
+django-cors-headers = "<5.0,>=4.7"
+google-auth = "<3.0,>=2.38"
+requests = "<3.0,>=2.32"
+python-dotenv = "<2.0,>=1.1"
+djangorestframework = "<4.0,>=3.15"
+djangorestframework-simplejwt = "<6.0,>=5.5"
+psycopg = {extras = ["binary"], version = "*"}
+gunicorn = "<24.0,>=23.0"
+certifi = "*"
+django-storages = {extras = ["s3"], version = "*"}
+boto3 = "*"
+
+[dev-packages]
+
+[requires]
+python_version = "3.13"

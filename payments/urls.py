@@ -1,0 +1,10 @@
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("availability/", views.availability, name="booking-availability"),
+    path("bookings/", views.my_bookings, name="my-bookings"),
+    path("order/", views.create_order, name="razorpay-create-order"),
+    path("verify/", views.verify_payment, name="razorpay-verify-payment"),
+]
