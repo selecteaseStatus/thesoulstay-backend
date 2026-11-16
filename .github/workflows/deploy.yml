@@ -59,8 +59,11 @@ jobs:
           set -Eeuo pipefail
           release_id="release-$(date -u +'%Y%m%d-%H%M%S')-${GITHUB_SHA::7}"
           archive_name="${release_id}.tar.gz"
+          temporary_archive="$RUNNER_TEMP/$archive_name"
+          final_archive="$GITHUB_WORKSPACE/$archive_name"
 
-          tar -czf "$GITHUB_WORKSPACE/$archive_name" \
+          # Build outside the checkout so tar never reads its own growing archive.
+          tar -czf "$temporary_archive" \
             --exclude='.git' \
             --exclude='.github' \
             --exclude='.env' \
@@ -78,10 +81,11 @@ jobs:
             --exclude='*.key' \
             .
 
-          if tar -tzf "$GITHUB_WORKSPACE/$archive_name" | grep -Eq '(^|/)\.env($|\.)|client_secret_.*\.json$'; then
+          if tar -tzf "$temporary_archive" | grep -Eq '(^|/)\.env($|\.)|client_secret_.*\.json$'; then
             echo "Secret configuration was found in the release archive" >&2
             exit 1
           fi
+          mv "$temporary_archive" "$final_archive"
 
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
           echo "archive_name=$archive_name" >> "$GITHUB_OUTPUT"
