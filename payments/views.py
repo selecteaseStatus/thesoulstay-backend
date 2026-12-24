@@ -173,8 +173,13 @@ def send_booking_confirmation(booking: Booking) -> bool:
             to=[attempt.guest_email],
         )
         message.attach_alternative(html_body, "text/html")
-        message.send(fail_silently=False)
-        if settings.EMAIL_BACKEND.endswith("console.EmailBackend"):
+        if settings.ZEPTOMAIL_API_TOKEN:
+            from .email_delivery import send_zeptomail
+
+            send_zeptomail(message, html_body)
+        else:
+            message.send(fail_silently=False)
+        if not settings.ZEPTOMAIL_API_TOKEN and settings.EMAIL_BACKEND.endswith("console.EmailBackend"):
             booking.confirmation_email_error = (
                 "Email preview generated in the Django console; SMTP is not configured."
             )
