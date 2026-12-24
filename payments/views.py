@@ -9,6 +9,7 @@ from datetime import date, timedelta
 
 import requests
 from django.conf import settings
+from django.core import signing
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_email
@@ -18,6 +19,7 @@ from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.cache import never_cache
 
 from authentication.views import _authenticated_user
 
@@ -194,6 +196,7 @@ def send_booking_confirmation(booking: Booking) -> bool:
 _send_booking_confirmation = send_booking_confirmation
 
 
+@never_cache
 @require_GET
 def availability(request: HttpRequest):
     _release_expired_holds()
@@ -320,6 +323,7 @@ def create_order(request: HttpRequest):
         {
             "key_id": settings.RAZORPAY_KEY_ID,
             "order_id": order_id,
+            "hold_token": signing.dumps(order_id, salt="payment-hold"),
             "amount": amount,
             "currency": "INR",
             "name": "The Soul Stay",
@@ -333,6 +337,23 @@ def create_order(request: HttpRequest):
         },
         status=201,
     )
+
+
+@csrf_exempt
+@require_POST
+def release_hold(request: HttpRequest):
+    payload = _json_body(request)
+    try:
+        order_id = signing.loads(payload.get("hold_token", ""), salt="payment-hold", max_age=3600)
+    except (signing.BadSignature, AttributeError, TypeError):
+        return JsonResponse({"detail": "Invalid hold token."}, status=400)
+    with transaction.atomic():
+        attempt = PaymentAttempt.objects.select_for_update().filter(razorpay_order_id=order_id).first()
+        if attempt and attempt.status == PaymentAttempt.Status.CREATED:
+            attempt.status = PaymentAttempt.Status.FAILED
+            attempt.save(update_fields=["status"])
+            attempt.reserved_nights.all().delete()
+    return JsonResponse({"ok": True})
 
 
 @csrf_exempt
@@ -361,9 +382,6 @@ def verify_payment(request: HttpRequest):
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected_signature, signature):
-        attempt.status = PaymentAttempt.Status.FAILED
-        attempt.save(update_fields=["status"])
-        attempt.reserved_nights.all().delete()
         return JsonResponse({"detail": "Payment signature verification failed."}, status=400)
 
     with transaction.atomic():
