@@ -152,16 +152,40 @@ class Booking(models.Model):
         return self.reference
 
 
+class DateBlock(models.Model):
+    start_date = models.DateField(help_text="First night to block.")
+    end_date = models.DateField(help_text="Last night to block, inclusive.")
+    reason = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-start_date"]
+        verbose_name_plural = "Date blocks"
+
+    def __str__(self):
+        return f"{self.start_date} – {self.end_date}"
+
+
 class BookingNight(models.Model):
     payment_attempt = models.ForeignKey(
         PaymentAttempt,
         on_delete=models.CASCADE,
         related_name="reserved_nights",
+        null=True,
+        blank=True,
+    )
+    date_block = models.ForeignKey(
+        DateBlock, on_delete=models.CASCADE, related_name="nights", null=True, blank=True,
     )
     date = models.DateField(unique=True)
 
     class Meta:
         ordering = ["date"]
+        constraints = [models.CheckConstraint(
+            condition=(models.Q(payment_attempt__isnull=False, date_block__isnull=True)
+                       | models.Q(payment_attempt__isnull=True, date_block__isnull=False)),
+            name="booking_night_has_one_owner",
+        )]
 
     def __str__(self) -> str:
         return self.date.isoformat()

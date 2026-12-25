@@ -206,7 +206,8 @@ _send_booking_confirmation = send_booking_confirmation
 def availability(request: HttpRequest):
     _release_expired_holds()
     blocked_dates = BookingNight.objects.filter(
-        Q(payment_attempt__status=PaymentAttempt.Status.PAID)
+        Q(date_block__isnull=False)
+        | Q(payment_attempt__status=PaymentAttempt.Status.PAID)
         | Q(
             payment_attempt__status=PaymentAttempt.Status.CREATED,
             payment_attempt__expires_at__gt=timezone.now(),

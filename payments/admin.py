@@ -1,9 +1,59 @@
+from datetime import timedelta
+
+from django import forms
 from django.contrib import admin, messages
+from django.db.models import Q
+from django.utils import timezone
 from django.utils.html import format_html
 
-from .models import Booking, BookingNight, BookingSetting, PaymentAttempt
+from .models import Booking, BookingNight, BookingSetting, DateBlock, PaymentAttempt
 from .notifications import send_booking_slack_notification
-from .views import send_booking_confirmation
+from .views import _release_expired_holds, send_booking_confirmation
+
+
+class DateBlockForm(forms.ModelForm):
+    class Meta:
+        model = DateBlock
+        fields = ("start_date", "end_date", "reason")
+        widgets = {
+            "start_date": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+            "end_date": forms.DateInput(attrs={"type": "date"}, format="%Y-%m-%d"),
+        }
+
+    def clean(self):
+        cleaned = super().clean()
+        start, end = cleaned.get("start_date"), cleaned.get("end_date")
+        if not start or not end:
+            return cleaned
+        if end < start:
+            raise forms.ValidationError("The last night must be on or after the first night.")
+        if (end - start).days > 3659:
+            raise forms.ValidationError("Select a range of up to 10 years.")
+        expired = Q(payment_attempt__status=PaymentAttempt.Status.CREATED,
+                    payment_attempt__expires_at__lt=timezone.now())
+        conflict = BookingNight.objects.filter(date__range=(start, end)).exclude(expired).first()
+        if conflict:
+            raise forms.ValidationError(f"{conflict.date} is already booked, held, or blocked.")
+        return cleaned
+
+
+@admin.register(DateBlock)
+class DateBlockAdmin(admin.ModelAdmin):
+    form = DateBlockForm
+    list_display = ("start_date", "end_date", "reason", "created_at")
+    readonly_fields = ("created_at",)
+
+    def get_readonly_fields(self, request, obj=None):
+        return self.readonly_fields + (("start_date", "end_date") if obj else ())
+
+    def save_model(self, request, obj, form, change):
+        _release_expired_holds()
+        super().save_model(request, obj, form, change)
+        if not change:
+            BookingNight.objects.bulk_create([
+                BookingNight(date=obj.start_date + timedelta(days=offset), date_block=obj)
+                for offset in range((obj.end_date - obj.start_date).days + 1)
+            ])
 
 
 @admin.register(BookingSetting)
@@ -227,18 +277,3 @@ class PaymentAttemptAdmin(admin.ModelAdmin):
             obj.document_file.url,
             doc_label,
         )
-
-
-@admin.register(BookingNight)
-class BookingNightAdmin(admin.ModelAdmin):
-    list_display = ("date", "guest_name", "status")
-    list_filter = ("date",)
-    ordering = ("-date",)
-
-    @admin.display(description="Guest")
-    def guest_name(self, obj):
-        return obj.payment_attempt.guest_name
-
-    @admin.display(description="Status")
-    def status(self, obj):
-        return obj.payment_attempt.get_status_display()
