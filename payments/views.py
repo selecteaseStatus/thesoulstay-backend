@@ -10,12 +10,13 @@ from datetime import date, timedelta
 import requests
 from django.conf import settings
 from django.core import signing
+from django.core.files.storage import default_storage
 from django.core.exceptions import ValidationError
 from django.core.mail import EmailMultiAlternatives
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpRequest, HttpResponseRedirect, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
@@ -24,6 +25,7 @@ from django.views.decorators.cache import never_cache
 from authentication.views import _authenticated_user
 
 from .models import Booking, BookingNight, BookingSetting, PaymentAttempt
+from .property_gallery import GALLERY_FILES, gallery_key
 from .notifications import send_booking_slack_notification
 
 logger = logging.getLogger(__name__)
@@ -199,6 +201,16 @@ def send_booking_confirmation(booking: Booking) -> bool:
 
 
 _send_booking_confirmation = send_booking_confirmation
+
+
+@never_cache
+@require_GET
+def property_photo(request: HttpRequest, slug: str):
+    if slug not in GALLERY_FILES:
+        return JsonResponse({"detail": "Photo not found."}, status=404)
+    if not settings.AWS_STORAGE_BUCKET_NAME or not hasattr(default_storage, "bucket"):
+        return JsonResponse({"detail": "Gallery storage is not configured."}, status=503)
+    return HttpResponseRedirect(default_storage.url(gallery_key(slug)))
 
 
 @never_cache
